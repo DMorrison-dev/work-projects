@@ -19,3 +19,7 @@ __pycache__/
 # Exception: public school calendars (no student records)
 !calendars/*.csv
 data/raw/
+# Tableau workbooks and converted output can hold real records
+*.twb
+*.twbx
+tableau-to-powerbi/converted/
