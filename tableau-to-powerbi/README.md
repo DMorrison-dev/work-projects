@@ -11,8 +11,19 @@ python -m t2pbi convert "My Workbook.twbx" --out converted
 ```
 
 Open `converted/My Workbook/My Workbook.pbip` in Power BI Desktop and refresh once. Then read
-`conversion-report.md` in the same folder. It lists every sheet and formula as converted, needs
-review or not converted, with the reason.
+`conversion-report.md` in the same folder. It gives every item one result: converted, approximated,
+not converted or not used, with the difference or the reason.
+
+| The report lists | Details |
+|---|---|
+| Sheets, formulas, source fields | Including the ones nothing uses |
+| Filters | Data source, sheet, action and shared filters |
+| Table calculations, parameters, actions | One line each |
+| Dashboard objects | Every sheet, control, text box, image and legend |
+| Layout differences | Dashboard by dashboard |
+
+The list is read from the workbook, not from the output, so an item the converter forgot shows up as
+"not converted" instead of disappearing.
 
 | Option | Use |
 |---|---|
@@ -33,7 +44,7 @@ Never commit real workbooks. `.gitignore` blocks `.twb`, `.twbx` and `converted/
 
 ## Checking the numbers
 
-"Converted" means translated with nothing flagged. It is not proof that the numbers match. To prove it:
+"Converted" means translated with no known difference. It is not proof that the numbers match. To prove it:
 
 1. In Tableau, point the workbook's data source at the CSV in `test-data/`. Power BI already uses the
    same rows.
@@ -61,10 +72,16 @@ match when they agree to the shorter one.
 | Null logic | Explicit blank checks, because DAX treats blank as 0 |
 | Bars, lines, bar-and-line, scatter, text tables, highlight tables | The matching Power BI visual |
 | Filters, filter controls and which sheets they affect | Visual filters, slicers and interactions |
+| Data source filters | A report-wide filter that FIXED expressions also respect |
+| Filters by formula, top and bottom filters | Applied, and flagged for review |
 | Sort orders, aliases, category colors, number formats, live titles | Kept |
 
+A sheet is not shown when one of its filters cannot be converted, because its numbers would be wrong.
+Two kinds are the exception and are flagged on the sheet: filters on empty values, and filters set by
+clicking another sheet.
+
 **Not converted, always reported:** filled and point maps, data blending, sets, numeric bins,
-secondary table calculations, regular expressions, trend and reference lines drawn by Tableau, images,
+secondary table calculations, subtotals, regular expressions, trend and reference lines drawn by Tableau, images,
 phone layouts, fonts, and link or parameter actions. A data source that relates several tables is
 flattened into one and flagged.
 

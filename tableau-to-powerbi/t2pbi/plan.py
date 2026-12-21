@@ -35,6 +35,7 @@ DATE_PARTS = {
                    None, "date"),
 }
 MAP_MARKS = {"Multipolygon", "Polygon"}
+OK, NEAR, NO = "converted", "approximated", "not converted"
 MNAMES, MVALUES = "[:Measure Names]", "[Multiple Values]"
 
 
@@ -96,6 +97,58 @@ class Table:
         self.by_field, self.shown, self.measures = {}, {}, {}
         self.model = dax.Model(name, ds.fields, plan.wb.parameters, self.column,
                                lambda p: plan.params[p]["measure"])
+        self.used = [set()]                 # row-level fields read, innermost build last
+        self.needs = {}                     # field -> row-level fields its column reads
+        self.param_filters = []             # data source filters that follow a parameter
+        self.lost_filters = []              # captions of data source filters that failed
+        self._source_filters()
+
+    def _source_filters(self):
+        """Data source filters remove rows before every calculation, FIXED ones included."""
+        tests, tr = [], dax.Translator(self.model, "column")
+        for f in self.ds.filters:
+            status, why = OK, ""
+            try:
+                if not (f.everything or is_all(f)):
+                    if self.filter_uses_param(f, f.instance):
+                        self.param_filters.append((f, f.instance))
+                        status, why = NEAR, "Follows its parameter, except inside FIXED formulas."
+                    else:
+                        tests.append(filter_test(tr, f, f.instance))
+            except Unsupported as e:
+                status, why = NO, f"{e}."
+                self.lost_filters.append(self.caption(f.instance))
+            self.plan.record(f, status, why)
+        if tests:
+            self.model.kept = self.add("Kept by data source filters", "boolean", " && ".join(tests),
+                                       hidden=True)
+
+    def filter_uses_param(self, f, column):
+        tree = self.model.resolve(f.tree) if f.tree else ("field", column)
+        return self.model.uses_param(tree)
+
+    def caption(self, column):
+        f = self.ds.fields.get(column)
+        return f.caption if f else column.strip("[]")
+
+    def frozen(self, tests):
+        """A hidden column for filters that cannot follow their parameter on this sheet."""
+        tr = dax.Translator(self.model, "column")
+        text = " && ".join(filter_test(tr, f, column) for f, column in tests)
+        for name, c in self.columns.items():
+            if c["expression"] == text:
+                return name
+        return self.add("Kept at current parameter value", "boolean", text, hidden=True)
+
+    def reads(self, fields):
+        """The fields given and every field their columns read."""
+        out, todo = set(), list(fields)
+        while todo:
+            name = todo.pop()
+            if name not in out:
+                out.add(name)
+                todo += self.needs.get(name, ())
+        return out
 
     def add(self, name, dtype, expression=None, **extra):
         name = self.names.get(name)
@@ -104,6 +157,7 @@ class Table:
 
     def column(self, field_name):
         """DAX column for a row-level Tableau field, created on first use."""
+        self.used[-1].add(field_name)
         if field_name in self.by_field:
             return self.by_field[field_name]
         f = self.model.field(field_name)
@@ -118,6 +172,7 @@ class Table:
             self.columns[name] = entry
             return name
         tr = dax.Translator(self.model, "column")
+        self.used.append(set())
         try:
             if f.group_of:
                 entry["expression"] = tr.group(f)
@@ -127,6 +182,8 @@ class Table:
             del self.by_field[field_name]
             self.names.taken.discard(name.lower())
             raise
+        finally:
+            self.needs[field_name] = self.used.pop()
         self.plan.formula_issues.setdefault((self.ds.name, field_name), []).extend(tr.issues)
         self.columns[name] = entry
         self._helpers()
@@ -202,6 +259,45 @@ class Table:
         return self.column(inst.column)
 
 
+def is_all(f):
+    """A filter control with nothing excluded."""
+    return f.kind == "categorical" and not f.members and f.low is None and f.condition is None \
+        and f.top is None
+
+
+def filter_test(tr, f, column):
+    """A row-level filter as a DAX condition."""
+    m, node = tr.m, ("field", column)
+    if f.condition is not None:
+        if f.tree is None:
+            raise Unsupported("a filter formula that could not be read")
+        tree = m.resolve(f.tree)
+        if m.level(tree) != "row":
+            raise Unsupported("a filter formula that uses an aggregate")
+        return tr.true(tree, "row")
+    if f.top:
+        raise Unsupported("a top or bottom filter on the data source")
+    if m.level(node) != "row":
+        raise Unsupported("a filter on an aggregate")
+    if tr.mixes_lod(node):
+        raise Unsupported("a filter on a level-of-detail formula")
+    dtype = m.field(column).dtype
+    kind = {"string": "str", "boolean": "bool", "date": "date", "datetime": "date"}.get(dtype, "num")
+    item = lambda v: (kind, v.lower() == "true" if kind == "bool" else v.strip("#")
+                      if kind == "date" else v)
+    if f.members:
+        test = tr.true(("in", node, [item(v) for v in f.members if v != "%null%"]), "row") \
+            if set(f.members) != {"%null%"} else "FALSE()"
+        if "%null%" in f.members:
+            test = f"({test} || ISBLANK({tr.value(node, 'row')}))"
+        return f"NOT {test}" if f.exclude else test
+    parts = [tr.true(("bin", op, node, item(v)), "row")
+             for op, v in ((">=", f.low), ("<=", f.high)) if v]
+    if not parts:
+        raise Unsupported(f"{f.kind} filter")
+    return f"({' && '.join(parts)})"
+
+
 class _NoSheet:
     sorts, colors = {}, {}
 
@@ -216,6 +312,8 @@ class Plan:
         self.formula_issues = {}            # (ds, field) -> [Issue]
         self.sheets = OrderedDict()         # worksheet name -> {"visual", "issues", "status"}
         self.notes = []
+        self.status = {}                    # id of a filter or dashboard object -> (status, why)
+        self.layout = OrderedDict()         # page name -> [difference]
         self.measure_names = Names()
         self.params = OrderedDict()
         self.tables = OrderedDict()
@@ -229,6 +327,9 @@ class Plan:
             if ds.table_count > 1:
                 self.notes.append(f"Data source \"{ds.caption}\" relates {ds.table_count} tables. "
                                   "They are flattened into one, so totals need checking.")
+
+    def record(self, item, status, why=""):
+        self.status[id(item)] = (status, why)
 
     # -- sheets -------------------------------------------------------------------
 
@@ -251,7 +352,9 @@ class Plan:
         return pages
 
     def _sheet(self, ws):
-        issues = []
+        issues, calcs = [], {}
+        for t in self.tables.values():
+            t.used = [set()]
         try:
             if not ws.datasources and not (ws.rows or ws.cols or ws.encodings):
                 raise Unsupported("empty worksheet")
@@ -261,12 +364,14 @@ class Plan:
                 raise Unsupported("data blending across data sources")
             if not sources:
                 raise Unsupported("no fields on the sheet")
-            visual = Sheet(self, ws, self.tables[sources.pop()], issues).build()
-            status = "review" if any(i.level == "review" for i in issues) else "converted"
+            sheet = Sheet(self, ws, self.tables[sources.pop()], issues)
+            calcs = sheet.calcs
+            visual = sheet.build()
+            status = NEAR if any(i.level == "review" for i in issues) else OK
         except (Unsupported, F.FormulaError) as e:
-            visual, status = None, "not converted"
+            visual, status = None, NO
             issues.append(Issue("unsupported", str(e)))
-        return {"visual": visual, "issues": issues, "status": status}
+        return {"visual": visual, "issues": issues, "status": status, "calcs": calcs}
 
     # -- pages --------------------------------------------------------------------
 
@@ -274,24 +379,30 @@ class Plan:
         pages, placed = [], set()
         sheets = {w.name: w for w in self.wb.worksheets}
         for board in self.wb.dashboards:
-            visuals = []
+            visuals, controls = [], []
+            notes = self.layout[board.name] = []
             for z in board.zones:
                 box = {"x": z.x * board.width, "y": z.y * board.height,
                        "w": z.w * board.width, "h": z.h * board.height}
                 box["x"], box["y"] = max(box["x"], 0), max(box["y"], 0)
                 box["w"] = min(box["w"], board.width - box["x"])
                 visual = self._zone(z, sheets, placed, board)
-                if visual and box["w"] > 0 and box["h"] > 0:
+                if visual and not (box["w"] > 0 and box["h"] > 0):
+                    self.record(z, NO, "It has no size on the dashboard.")
+                elif visual:
                     floor = {"slicer": 48, "text": 34}.get(visual["type"], 0)
                     if box["h"] < floor:
-                        self._once("Some filter controls and text boxes were made slightly taller, "
-                                   "to Power BI's minimum height.")
+                        notes.append(f"{self.zone_name(z)}: {floor - box['h']:.0f} pixels taller, "
+                                     "to reach Power BI's minimum height.")
                         box["h"] = floor
                         box["y"] = max(min(box["y"], board.height - floor), 0)
                     visuals.append({**visual, **box})
-            if board.phone_layout:
-                self._once("Phone layouts were not converted. Power BI shows the desktop page.")
+                    if z.kind == "filter":
+                        controls.append((z, visuals[-1]))
             self._share_selection(visuals)
+            for z, v in controls:
+                self._control_status(z, v, visuals)
+            self._layout_notes(board, notes, sheets)
             pages.append({"name": board.name, "width": board.width, "height": board.height,
                           "visuals": visuals, "interactions": self._interactions(board, visuals)})
         for ws in self.wb.worksheets:
@@ -299,28 +410,82 @@ class Plan:
                 visual = self.sheets[ws.name]["visual"] or self._placeholder(ws.name)
                 pages.append({"name": ws.name, "width": 1280, "height": 720, "visuals": [
                     {**visual, "x": 20, "y": 20, "w": 1240, "h": 680}]})
-        other = [k for k, _ in self.wb.actions if k not in ("tsl-filter", "brush")]
-        self.notes.append("Fonts, borders and background shading use Power BI defaults.")
-        if any(f.hide for w in self.wb.worksheets for f in w.filters):
-            self.notes.append("Some sheets hide members. Hidden members are left out of the visual "
-                              "but still counted in table calculations. Confirm one in Tableau.")
-        if other:
-            self.notes.append(f"{len(other)} dashboard actions (links, navigation or parameter "
-                              "changes) were not converted.")
+                notes = self.layout[f"Worksheet \"{ws.name}\", which is on no dashboard"] = [
+                    "Shown on its own 1280 by 720 page. Tableau fits it to the window."]
+                if ws.styling:
+                    notes.append("Set by hand in Tableau, Power BI default here: "
+                                 f"{', '.join(ws.styling)}.")
         return pages
+
+    @staticmethod
+    def zone_name(z):
+        """How the report refers to a dashboard object."""
+        if z.kind == "sheet":
+            return f"Sheet \"{z.ref}\""
+        if z.kind == "bitmap":
+            return f"Image \"{re.split(r'[/\\\\]', z.ref or 'unnamed')[-1]}\""
+        kind = {"filter": "Filter control", "paramctrl": "Parameter control", "text": "Text box",
+                "title": "Dashboard title", "color": "Color legend"}.get(z.kind, z.kind.capitalize())
+        found = reader.refs(z.ref)
+        if found and z.kind != "color":
+            return f"{kind} \"{z.label or found[0][1].strip('[]')}\""
+        return f"{kind} at {z.x:.0%} across, {z.y:.0%} down"
+
+    def _layout_notes(self, board, notes, sheets):
+        """Every way the page will look different from the Tableau dashboard."""
+        if board.automatic:
+            notes.append(f"Fixed size of {board.width} by {board.height} here. Tableau resizes it "
+                         "to the window.")
+        if board.phone_layout == "generated":
+            notes.append("Tableau makes a phone layout by itself. Power BI has none until one is "
+                         "added.")
+        elif board.phone_layout:
+            notes.append("The phone layout designed in Tableau was not converted.")
+        if board.background:
+            notes.append("The dashboard background color was not converted.")
+        for z in board.zones:
+            name = self.zone_name(z)
+            status, why = self.status.get(id(z), (NO, ""))
+            if status == NO and z.kind != "sheet":
+                notes.append(f"{name}: missing. {why}".strip())
+                continue
+            if z.kind == "color":
+                notes.append(f"{name}: {why}")
+            if z.styled and status != NO:
+                notes.append(f"{name}: {', '.join(z.styled)} not kept.")
+            if z.kind == "sheet" and status == NO:
+                notes.append(f"{name}: a text box with the reason stands in its place.")
+            elif z.kind == "sheet" and sheets[z.ref].styling:
+                notes.append(f"{name}: set by hand in Tableau, Power BI default here: "
+                             f"{', '.join(sheets[z.ref].styling)}.")
+
+    def _control_status(self, z, slicer, visuals):
+        """What a reader will notice about a filter control."""
+        why = []
+        if any(f.get("control") == slicer["control"] for v in visuals for f in v.get("filters", ())):
+            why.append("The saved selection stays on the visuals, so this control can narrow it "
+                       "but not widen it.")
+        if z.mode == "dropdown":
+            why.append("Tableau allows one value. Here CTRL and a click can pick several.")
+        if not any(slicer["control"] in v.get("controls", ()) for v in visuals):
+            why.append("No converted sheet on this page uses it.")
+        self.record(z, NEAR if why else OK, " ".join(why))
 
     def _interactions(self, board, visuals):
         """Which visuals may filter which. Tableau links sheets only through actions, and a
         filter control affects only the sheets that use its field."""
-        kinds = {k for k, source in self.wb.actions if source in (board.name, None)}
-        linked = "Filter" if "tsl-filter" in kinds else "Highlight" if "brush" in kinds else "NoFilter"
+        def linked(sheet):
+            kinds = {a.kind for a in self.wb.actions
+                     if a.dashboard == board.name and a.worksheet in (None, sheet)}
+            return "Filter" if "tsl-filter" in kinds else \
+                "Highlight" if "brush" in kinds else "NoFilter"
         out = []
         for i, a in enumerate(visuals):
             for j, b in enumerate(visuals):
                 if i == j or "text" == a["type"] or "text" == b["type"]:
                     continue
                 if a["type"] != "slicer":
-                    mode = "NoFilter" if b["type"] == "slicer" else linked
+                    mode = "NoFilter" if b["type"] == "slicer" else linked(a.get("sheet"))
                 elif b["type"] == "slicer":
                     continue
                 elif a.get("control") and a["control"] not in b.get("controls", ()):
@@ -340,7 +505,9 @@ class Plan:
                      if f.get("control") == s["control"]]
             states = {repr({k: f.get(k) for k in ("kind", "values", "low", "high", "exclude")})
                       for _, f in using}
-            if len(states) != 1 or using[0][1]["exclude"]:
+            sharing = [v for v in visuals if s["control"] in v.get("controls", ())]
+            if len(states) != 1 or len(using) != len(sharing) or using[0][1]["exclude"] \
+                    or using[0][1]["kind"] == "top":
                 continue
             s["selection"] = using[0][1]
             for v, f in using:
@@ -351,39 +518,64 @@ class Plan:
         return {"type": "text", "text": f"{name}: not converted ({why})"}
 
     def _zone(self, z, sheets, placed, board):
+        """The visual for a dashboard object, or None. Always records what became of it."""
+        found = reader.refs(z.ref)
+        z.label = None
+        if found and found[0][0] in self.tables:
+            ds, name = found[0]
+            inst = next((w.instances[(ds, name)] for w in sheets.values()
+                         if (ds, name) in w.instances), None)
+            z.label = self.tables[ds].caption(inst.column if inst else name)
+        self.record(z, OK)
         if z.kind == "sheet":
             if z.ref not in sheets:
+                self.record(z, NO, "The workbook does not contain this sheet.")
                 return None
             placed.add(z.ref)
-            return self.sheets[z.ref]["visual"] or self._placeholder(z.ref)
+            sheet = self.sheets[z.ref]
+            if sheet["visual"] is None:
+                self.record(z, NO, "Its worksheet was not converted.")
+                return self._placeholder(z.ref)
+            if sheet["status"] == NEAR:
+                self.record(z, NEAR, "See its worksheet.")
+            title = sheet["visual"]["title"]
+            return {**sheet["visual"], "sheet": z.ref,
+                    "title": title if z.show_title else {**title, "hidden": True}}
         if z.kind == "title":
             return {"type": "text", "text": board.name, "size": 18}
         if z.kind == "text":
-            return {"type": "text", "text": z.text} if z.text else None
+            if z.text:
+                return {"type": "text", "text": z.text}
+            self.record(z, NO, "It is empty.")
+            return None
         if z.kind == "bitmap":
-            self._once("Images on dashboards were not copied. Add them in Power BI.")
+            self.record(z, NO, "Images are not copied. Add it in Power BI.")
             return None
         if z.kind == "paramctrl":
             for ref in re.findall(r"\[[^\]]*\]$", z.ref or ""):
                 if ref in self.params:
                     p = self.params[ref]
+                    z.label = p["param"].caption
+                    if p["param"].domain != "list":
+                        self.record(z, NEAR, "A list of values to pick from. Tableau lets readers "
+                                             "type or slide to a value.")
                     return {"type": "slicer", "table": p["table"], "column": p["column"],
-                            "title": p["param"].caption, "single": True,
+                            "title": p["param"].caption, "single": True, "strict": True,
                             "default": self._default(p["param"]), "dtype": p["param"].dtype}
+            self.record(z, NO, "The workbook does not define this parameter.")
             return None
         if z.kind == "filter":
             return self._slicer(z, board, sheets)
-        if z.kind != "color":               # Power BI charts draw their own legend
-            self._once(f"Dashboard objects of type \"{z.kind}\" were not converted.")
+        if z.kind == "color":
+            self.record(z, NEAR, "Power BI draws the legend inside the chart, not as its own box.")
+        else:
+            self.record(z, NO, f"No equivalent for a \"{z.kind}\" object.")
         return None
-
-    def _once(self, text):
-        if text not in self.notes:
-            self.notes.append(text)
 
     def _slicer(self, z, board, sheets):
         found = reader.refs(z.ref)
         if not found or found[0][0] not in self.tables or found[0][1] in (MNAMES, MVALUES):
+            self.record(z, NO, "A control that picks measures has no slicer equivalent.")
             return None
         ds, name = found[0]
         inst = next((ws.instances[(ds, name)] for ws in sheets.values()
@@ -395,9 +587,10 @@ class Plan:
             column = table.filter_column(inst) if inst.derivation == "None" \
                 else table.display(inst, _NO_SHEET)[0]
         except Unsupported as e:
-            self._once(f"Filter control on \"{board.name}\" was not converted: {e}.")
+            self.record(z, NO, f"{e}.")
             return None
-        return {"type": "slicer", "table": table.name, "column": column, "single": False,
+        return {"type": "slicer", "table": table.name, "column": column,
+                "single": z.mode == "dropdown", "list": z.mode in ("checklist", "radiolist"),
                 "title": table.ds.fields[inst.column].caption, "control": (ds, name),
                 "dtype": table.columns[column]["dtype"]}
 
@@ -417,7 +610,7 @@ class Plan:
                               self.row_count)
             names = {c["source"]: c["name"] for c in t.columns.values() if "source" in c}
             out.append({"name": t.name, "columns": list(t.columns.values()),
-                        "measures": list(t.measures.values()),
+                        "measures": list(t.measures.values()), "kept": t.model.kept,
                         "rows": {names[f]: values for f, values in data.items()}})
             self._link_parameters(dsn, data)
         return out
@@ -484,6 +677,8 @@ class Sheet:
                        for f in ws.filters if f.hide}
         self.unhide = set()
         self.cond_key = ()
+        self.calcs = {}                     # pill name -> (status, why) for table calculations
+        self.shown = set()                  # pill names that reached the visual
 
     def review(self, text):
         issue = Issue("review", text)
@@ -530,33 +725,64 @@ class Sheet:
 
     # -- filters ----------------------------------------------------------------------
 
+    def has_table_calc(self):
+        pills = self.rows + self.cols + [p for _, p in self.marks] + self._pills(self.ws.measure_values)
+        return any(p.calc or self.m.field_level(p.column) == "tablecalc" for p in pills
+                   if p not in (MNAMES, MVALUES))
+
     def filters(self):
-        out, tests = [], []
+        if self.t.lost_filters:             # never show numbers that a lost filter would change
+            raise Unsupported("data source filter on " + ", ".join(self.t.lost_filters))
+        out, tests, moving = [], list(self.t.param_filters), []
         for f in self.ws.filters:
-            if f.ds != self.t.ds.name:
-                continue
-            if f.instance.startswith("[Action ") or f.instance.startswith("[Tooltip "):
-                self.review("A filter set by a dashboard action was not applied.")
-                continue
+            status, why = OK, ""
             inst = reader.instance(self.ws, (f.ds, f.instance))
-            if f.kind == "categorical" and not f.members and f.low is None:
-                continue                    # "All": a control with nothing excluded
-            if f.everything:
-                self.review("A filter on empty values was not applied.")
-                continue
-            if f.context:
-                self.review("Context filter: FIXED calculations on this sheet ignore it here.")
-            row_level = inst.derivation == "None" and self.m.field_level(inst.column) == "row"
-            if row_level and self.m.uses_param(("field", inst.column)):
-                tests.append((inst, f))
-                continue
-            out.append(self.one_filter(inst, f))
-        if tests:
+            if f.ds != self.t.ds.name:
+                status, why = NO, "It filters a different data source than the sheet shows."
+            elif f.instance.startswith(("[Action ", "[Tooltip ")):
+                status, why = NEAR, "Set by clicking another sheet. Power BI's own cross-filtering " \
+                                    "stands in for it, starting with nothing selected."
+            elif is_all(f):
+                pass                        # a control with nothing excluded
+            elif f.everything:
+                status, why = NO, "A filter on empty values was not applied."
+            else:
+                if f.context:
+                    status, why = NEAR, "Context filter: FIXED formulas on this sheet ignore it here."
+                if f.hide and self.has_table_calc():
+                    status, why = NEAR, "Hidden members are left out but still counted in table " \
+                                        "calculations. Confirm one in Tableau."
+                row_level = inst.derivation == "None" and self.m.field_level(inst.column) == "row"
+                if f.condition is not None or (
+                        row_level and self.m.uses_param(("field", inst.column))):
+                    tests.append((f, inst.column))
+                    moving.append(f)
+                    if f.condition is not None:
+                        status, why = NEAR, "A filter by formula. It is tested on each row here, " \
+                                            "and on each member in Tableau."
+                else:
+                    out.append(self.one_filter(inst, f))
+                    if f.top:
+                        status, why = NEAR, "Top or bottom filter. Tableau picks the members before " \
+                                            "other filters, Power BI after them."
+            self.plan.record(f, status, why)
+            if status != OK:
+                self.review(f"Filter on \"{self.t.caption(inst.column)}\": {why}")
+        if tests and self.has_table_calc():
+            why = "Fixed at the current parameter value, because the sheet has a table calculation."
+            out.append({"exclude": False, "column": self.t.frozen(tests), "dtype": "boolean",
+                        "kind": "in", "values": ["true"]})
+            for f in moving:
+                self.plan.record(f, NEAR, why)
+            self.review("Filters that use a parameter: " + why)
+        elif tests:
             self.condition = self._condition(tests)
         return out
 
     def one_filter(self, inst, f):
         spec = {"exclude": f.exclude, "control": (f.ds, f.instance)}
+        if f.top:
+            return self.top_filter(inst, f)
         if self.is_measure(inst) and not (inst.derivation == "None" and not inst.calc):
             spec["measure"] = self.measure(inst)
             spec["dtype"] = "real"
@@ -571,23 +797,34 @@ class Sheet:
             raise Unsupported(f"{f.kind} filter")
         return spec
 
+    def top_filter(self, inst, f):
+        """Tableau's "Top 10 by" filter."""
+        count, end, text, direction = f.top
+        if not (count or "").isdigit() or end not in ("top", "bottom") or f.tree is None:
+            raise Unsupported("top filter with a computed size")
+        tree = self.m.resolve(f.tree)
+        if self.m.level(tree) != "agg":
+            raise Unsupported("top filter that is not ranked by an aggregate")
+        tr = dax.Translator(self.m, "measure")
+        expression = tr.value(tree, "agg")
+        self.t._helpers()
+        self.issues.extend(i for i in tr.issues if i not in self.issues)
+        key = ("top", expression)
+        if key not in self.t.measures:
+            name = self._free(f"Rank {self.t.caption(inst.column)} by")
+            self.t.measures[key] = {"name": name, "expression": expression, "format": None,
+                                    "dtype": "real", "hidden": True}
+        column = self.t.filter_column(inst)
+        return {"exclude": False, "control": (f.ds, f.instance), "column": column, "kind": "top",
+                "dtype": self.t.columns[column]["dtype"], "count": int(count),
+                "by": self.t.measures[key]["name"],
+                "descending": (direction == "DESC") is (end == "top")}
+
     def _condition(self, tests):
         """Row-level filters that follow a parameter, as DAX applied inside each measure."""
         tr = dax.Translator(self.m, "measure")
-        parts = []
-        for inst, f in tests:
-            dtype = self.m.field(inst.column).dtype
-            node = ("field", inst.column)
-            if f.members:
-                kinds = {"string": "str", "boolean": "bool"}
-                items = [(kinds.get(dtype, "num"), m.lower() == "true" if dtype == "boolean" else m)
-                         for m in f.members if m != "%null%"]
-                test = tr.true(("in", node, items), "row")
-                if "%null%" in f.members:
-                    test = f"({test} || ISBLANK({tr.value(node, 'row')}))"
-                parts.append(f"NOT {test}" if f.exclude else test)
-            else:
-                raise Unsupported("range filter on a formula that uses a parameter")
+        parts = [filter_test(tr, f, column) for f, column in tests]
+        self.t._helpers()
         self.issues.extend(i for i in tr.issues if i not in self.issues)
         self.cond_key = tuple(parts)
         return " && ".join(parts)
@@ -640,14 +877,40 @@ class Sheet:
         return out
 
     def measure(self, p):
-        """Name of the measure for a pill, created on first use."""
+        """Name of the measure for a pill, noting how well a table calculation carried over."""
+        self.shown.add(p.name)
+        if not (p.calc or self.m.field_level(p.column) == "tablecalc"):
+            return self._measure(p)
+        before = len(self.issues)
+        try:
+            name = self._measure(p)
+        except Unsupported as e:
+            self.calcs[p.name] = (NO, f"{e}.")
+            raise
+        why = " ".join(i.text for i in self.issues[before:] if i.level == "review")
+        if p.name not in self.calcs:
+            self.calcs[p.name] = (NEAR if why else OK, why)
+        return name
+
+    def _measure(self, p):
+        """The measure for a pill, created on first use."""
         f = self.m.field(p.column)
         level = self.m.field_level(p.column)
         along = self.addressing(p.calc) if p.calc else None
         key = (p.column, p.derivation, p.calc and (p.calc.kind, tuple(along), p.calc.offset),
                self.cond_key, tuple(sorted(self.unhide)) if p.calc else ())
         if key in self.t.measures:
-            return self.t.measures[key]["name"]
+            known = self.t.measures[key]
+            self.issues.extend(i for i in known["issues"] if i not in self.issues)
+            self.t.used[0] |= known["used"]
+            return known["name"]
+        self.t.used.append(set())
+        try:
+            return self._new_measure(p, f, level, along, key)
+        finally:
+            self.t.used[0] |= self.t.used.pop()
+
+    def _new_measure(self, p, f, level, along, key):
         if p.calc_count > 1:
             raise Unsupported("secondary table calculation")
         tr = dax.Translator(self.m, "measure", along, self.unhide)
@@ -656,7 +919,7 @@ class Sheet:
             name = AGG_NAMES.get(p.derivation)
             if p.derivation == "None":
                 name = "SUM"
-                self.review(f"\"{f.caption}\" is not aggregated in Tableau. It is summed here.")
+                tr.note("review", f"\"{f.caption}\" is not aggregated in Tableau. It is summed here.")
             if name is None:
                 raise Unsupported(f"aggregation {p.derivation}")
             base = tr.agg(name, [node])
@@ -685,7 +948,8 @@ class Sheet:
         fmt = fmt or ("0.0%" if percent else number_format(None, dtype))
         label = self._free(label)
         self.t._helpers()
-        self.t.measures[key] = {"name": label, "expression": base, "format": fmt, "dtype": dtype}
+        self.t.measures[key] = {"name": label, "expression": base, "format": fmt, "dtype": dtype,
+                                "issues": list(tr.issues), "used": set(self.t.used[-1])}
         return label
 
     def _free(self, label):
@@ -725,7 +989,20 @@ class Sheet:
     def ref(self, p, role_measure=False):
         if role_measure:
             return {"measure": self.measure(p), "table": self.t.name}
+        self.shown.add(p.name)
         return {"column": self.t.display(p, self.ws)[0], "table": self.t.name}
+
+    def _leftovers(self):
+        """Nothing on a shelf may vanish without a word."""
+        for ch, p in [*(("shelf", p) for p in self.rows + self.cols), *self.marks]:
+            if p not in (MNAMES, MVALUES) and p.name not in self.shown:
+                self.shown.add(p.name)
+                place = {"lod": "Detail", "shelf": "a shelf"}.get(ch, ch.capitalize())
+                self.review(f"\"{self.t.caption(p.column)}\" on {place} was not converted.")
+        for name in sorted(self.t.reads(self.t.used[0])):
+            for i in self.plan.formula_issues.get((self.t.ds.name, name), ()):
+                if i.level == "review" and all(i.text != known.text for known in self.issues):
+                    self.review(f"Formula \"{self.t.caption(name)}\": {i.text}")
 
     def build(self):
         kind = self.mark()
@@ -750,6 +1027,7 @@ class Sheet:
         visual.update(roles=roles, filters=filters, table=self.t.name,
                       controls=[(f.ds, f.instance) for f in self.ws.filters],
                       title=self._title(), colors=self._colors(color), sort=self._sort(roles))
+        self._leftovers()
         return visual
 
     def _rows_shown(self):
@@ -812,14 +1090,22 @@ class Sheet:
 
     def _sort(self, roles):
         for ref, direction, by in self.ws.computed_sorts:
-            if not by:
+            p = reader.instance(self.ws, by or ref)
+            if not by:                      # by its own values; ascending is already the default
+                if direction != "DESC" or p.column not in self.t.ds.fields:
+                    continue
+                shown = {"column": self.t.display(p, self.ws)[0], "table": self.t.name}
+                if shown in (roles.get("Category") or roles.get("Rows") or [])[:1]:
+                    return {"ref": shown, "descending": True}
+                self.review(f"\"{self.t.caption(p.column)}\" runs from high to low in Tableau, and "
+                            "low to high here.")
                 continue
-            p = reader.instance(self.ws, by)
-            if self.is_measure(p):
-                try:
-                    return {"measure": self.measure(p), "descending": direction == "DESC"}
-                except Unsupported:
-                    self.review("A sort by another field was not converted.")
+            try:
+                if self.is_measure(p):
+                    return {"ref": self.ref(p, True), "descending": direction == "DESC"}
+            except Unsupported:
+                pass
+            self.review("A sort by another field was not converted.")
         return None
 
     def _tips(self, used):
@@ -900,13 +1186,17 @@ class Sheet:
                 raise Unsupported("map of points")
         details = [p for ch, p in self.marks if ch in ("lod", "text") and p not in (MNAMES, MVALUES)
                    and not self.is_measure(p)]
-        roles["Category"] = self._unique(
-            [self.ref(p) for p in self.dims(self.rows + self.cols) + details])[:1]
+        found = self._unique([self.ref(p) for p in self.dims(self.rows + self.cols) + details])
+        roles["Category"] = found[:1]
+        if len(found) > 1:
+            self.review("Only one field splits the points here.")
         roles["X"] = [self.ref(axis_c[0], True)]
         roles["Y"] = [self.ref(axis_r[0], True)]
         roles["Series"] = [self.ref(p) for p in self.dims(color)][:1]
         roles["Size"] = [self.ref(p, True) for ch, p in self.marks
                          if ch == "size" and p != MVALUES and self.is_measure(p)][:1]
+        if len(self.dims(color)) > 1:
+            self.review("Only one color field was converted.")
         if len(axis_r) > 1 or len(axis_c) > 1:
             self.review("Only the first measure on each axis was converted.")
         return {"type": "scatter"}

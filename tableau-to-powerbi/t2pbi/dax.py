@@ -107,21 +107,22 @@ class Model:
         self.ast = {}
         self.errors = {}
         self.helpers = {}           # helper column name -> row-level syntax tree
+        self.kept = None            # column that is true for rows the data source filters keep
         for name, f in fields.items():
             if f.formula is None:
                 continue
             try:
                 tree = f.ast or F.parse(f.formula)
-                self.ast[name] = self._resolve(tree)
+                self.ast[name] = self.resolve(tree)
             except F.FormulaError as e:
                 self.errors[name] = str(e)
         self._level, self._param = {}, {}
 
-    def _resolve(self, node):
+    def resolve(self, node):
         """Read [Name] as a parameter when only a parameter has that name."""
         if node[0] == "field" and node[1] not in self.fields and node[1] in self.parameters:
             return ("param", node[1])
-        return F.rebuild(node, self._resolve)
+        return F.rebuild(node, self.resolve)
 
     def tref(self):
         return "'" + self.table.replace("'", "''") + "'"
@@ -717,6 +718,7 @@ class Translator:
         return None
 
     def mixes_lod(self, node, seen=()):
+        """Whether a level-of-detail expression appears anywhere below node."""
         for n in F.walk(node):
             if n[0] == "lod":
                 return True
@@ -830,7 +832,8 @@ class Translator:
         t = self.m.tref()
         keep = f"ALLEXCEPT({t}, {', '.join(cols)})" if cols else f"REMOVEFILTERS({t})"
         inner = self.value(body, "agg")
-        return f"CALCULATE({inner}, {keep})"
+        kept = f", {self.m.cref(self.m.kept)} = TRUE()" if self.m.kept else ""
+        return f"CALCULATE({inner}, {keep}{kept})"
 
     # -- table calculations ----------------------------------------------------------
 

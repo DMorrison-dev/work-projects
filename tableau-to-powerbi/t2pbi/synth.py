@@ -57,6 +57,9 @@ def harvest(ds, worksheets, trees, personal):
         for ref, members in ws.sorts.items():
             for m in members:
                 add(plain.get(ref, ref[1]), m)
+    for flt in ds.filters:
+        for m in flt.members:
+            add(flt.instance, m, 1 if flt.exclude else 12)
     for tree in trees.values():
         for node in F.walk(tree):
             _from_condition(node, add)

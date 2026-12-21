@@ -189,9 +189,11 @@ def projection(ref, active=False):
 
 
 def filter_body(ref, spec):
-    """The semantic filter for a list of members or a range."""
+    """The semantic filter for a list of members, a range or a top N."""
     column = field_expr(ref, "t")
     dtype = spec["dtype"]
+    if spec["kind"] == "top":
+        return _top_body(ref, spec, column)
     if spec["kind"] == "in":
         test = {"In": {"Expressions": [column], "Values": [
             [{"Literal": {"Value": value_literal(v, dtype)}}] for v in spec["values"]]}}
@@ -208,6 +210,18 @@ def filter_body(ref, spec):
             "Where": [{"Condition": test}]}
 
 
+def _top_body(ref, spec, column):
+    table = {"Name": "t", "Entity": ref["table"], "Type": 0}
+    by = field_expr({"measure": spec["by"]}, "t")
+    query = {"Version": 2, "From": [table], "Select": [{**column, "Name": "field"}],
+             "OrderBy": [{"Direction": 2 if spec["descending"] else 1, "Expression": by}],
+             "Top": spec["count"]}
+    return {"Version": 2, "From": [
+        {"Name": "subquery", "Expression": {"Subquery": {"Query": query}}, "Type": 2}, table],
+        "Where": [{"Condition": {"In": {"Expressions": [column],
+                                        "Table": {"SourceRef": {"Source": "subquery"}}}}}]}
+
+
 def _filter_ref(spec, table):
     key = "measure" if "measure" in spec else "column"
     return {key: spec[key], "table": table}
@@ -218,7 +232,7 @@ def filter_config(filters, table, seed):
     for i, spec in enumerate(filters):
         ref = _filter_ref(spec, table)
         out.append({"name": ident(seed, "filter", i), "field": field_expr(ref),
-                    "type": "Categorical" if spec["kind"] == "in" else "Advanced",
+                    "type": {"in": "Categorical", "top": "TopN"}.get(spec["kind"], "Advanced"),
                     "filter": filter_body(ref, spec), "howCreated": "User"})
     return {"filters": out}
 
@@ -226,7 +240,7 @@ def filter_config(filters, table, seed):
 def _title(title, size=None):
     text = title.get("text", "")
     value = {"expr": field_expr(title)} if "measure" in title else lit(text_literal(text))
-    props = {"show": lit("true"), "text": value}
+    props = {"show": lit("false" if title.get("hidden") else "true"), "text": value}
     if size:
         props["fontSize"] = lit(f"{size}D")
     return [{"properties": props}]
@@ -294,7 +308,7 @@ def _objects(visual):
 
 def _sort(visual):
     if visual.get("sort"):
-        ref = {"measure": visual["sort"]["measure"], "table": visual["table"]}
+        ref = visual["sort"]["ref"]
         way = "Descending" if visual["sort"]["descending"] else "Ascending"
         return {"sort": [{"field": field_expr(ref), "direction": way}]}
     # Power BI sorts charts by value unless told otherwise. Tableau sorts by the dimension.
@@ -327,10 +341,13 @@ def data_visual(visual, seed):
 
 def slicer(visual, seed):
     ref = {"column": visual["column"], "table": visual["table"]}
-    objects = {"data": [{"properties": {"mode": lit("'Dropdown'")}}],
+    mode = "'Basic'" if visual.get("list") else "'Dropdown'"
+    objects = {"data": [{"properties": {"mode": lit(mode)}}],
                "header": [{"properties": {"show": lit("false")}}],
-               "selection": [{"properties": {"singleSelect": lit("true" if visual["single"]
-                                                                 else "false")}}]}
+               "selection": [{"properties": {
+                   # "single" is one click, one value; "strict" also never allows none or several
+                   "singleSelect": lit("true" if visual["single"] else "false"),
+                   "strictSingleSelect": lit("true" if visual.get("strict") else "false")}}]}
     spec = visual.get("selection")
     if visual.get("default") is not None:
         spec = {"kind": "in", "values": [visual["default"]], "dtype": visual["dtype"]}
@@ -349,6 +366,14 @@ def textbox(visual, seed):
         {"properties": {"paragraphs": [{"textRuns": [run]}]}}]}, "drillFilterOtherVisuals": True}}
 
 
+def _kept_rows(project):
+    """Report-wide filters that stand in for Tableau's data source filters."""
+    spec = {"kind": "in", "values": ["true"], "dtype": "boolean"}
+    found = [filter_config([{**spec, "column": t["kept"]}], t["name"], "report " + t["name"])
+             ["filters"][0] for t in project["tables"] if t.get("kept")]
+    return {"filterConfig": {"filters": found}} if found else {}
+
+
 def write_report(folder, project, model_folder):
     definition = folder / "definition"
     _json(folder / "definition.pbir", {
@@ -363,7 +388,8 @@ def write_report(folder, project, model_folder):
             "reportVersionAtImport": {"visual": "2.0.0", "report": "3.0.0", "page": "2.0.0"}}},
         "resourcePackages": [{"name": "RegisteredResources", "type": "RegisteredResources",
                               "items": [{"name": THEME, "path": THEME, "type": "CustomTheme"}]}],
-        "settings": {"useStylableVisualContainerHeader": True}})
+        "settings": {"useStylableVisualContainerHeader": True},
+        **_kept_rows(project)})
     _json(folder / "StaticResources" / "RegisteredResources" / THEME,
           {"name": THEME, "dataColors": PALETTE})
     page_ids = []

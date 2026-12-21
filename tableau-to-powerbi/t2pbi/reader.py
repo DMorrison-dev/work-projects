@@ -52,6 +52,8 @@ class DataSource:
     table_count: int = 1
     colors: dict = field(default_factory=dict)      # instance name -> {member: hex}
     sorts: dict = field(default_factory=dict)       # instance or field name -> [members]
+    filters: list = field(default_factory=list)     # remove rows before anything else runs
+    shared: list = field(default_factory=list)      # [Filter] several sheets take part in
 
 
 @dataclass
@@ -85,6 +87,9 @@ class Filter:
     hide: bool = False              # Tableau "Hide": removed from view, kept in table calculations
     context: bool = False
     everything: bool = False        # a range control left at "all values"
+    condition: str = None           # "by formula" filter
+    tree: tuple = None              # the parsed condition, with personal values replaced
+    top: tuple = None               # (count, "top" or "bottom", formula, direction)
 
 
 @dataclass
@@ -104,6 +109,7 @@ class Worksheet:
     colors: dict = field(default_factory=dict)      # (ds, instance) -> {member: hex}
     formats: dict = field(default_factory=dict)     # (ds, instance) -> Tableau format
     extras: list = field(default_factory=list)      # analytics Tableau draws on top
+    styling: list = field(default_factory=list)     # looks that are not carried over
 
 
 @dataclass
@@ -115,6 +121,10 @@ class Zone:
     h: float
     ref: str = None                 # worksheet name, or field for filter controls
     text: str = ""
+    mode: str = None                # how a control is drawn
+    show_title: bool = True
+    label: str = None               # caption of the field a control shows
+    styled: list = field(default_factory=list)      # borders, background or text formatting
 
 
 @dataclass
@@ -123,7 +133,18 @@ class Dashboard:
     width: int
     height: int
     zones: list
-    phone_layout: bool = False
+    phone_layout: str = None        # "generated" by Tableau or "designed" by a person
+    automatic: bool = False         # follows the size of the window
+    containers: int = 0             # layout containers, which only position other objects
+    background: bool = False
+
+
+@dataclass
+class Action:
+    kind: str                       # tsl-filter, brush, ...
+    name: str
+    dashboard: str = None           # where it starts; None means the worksheet itself
+    worksheet: str = None
 
 
 @dataclass
@@ -133,7 +154,7 @@ class Workbook:
     parameters: dict
     worksheets: list
     dashboards: list
-    actions: list = field(default_factory=list)     # [(kind, source dashboard or None)]
+    actions: list = field(default_factory=list)     # [Action]
 
 
 def load_xml(path):
@@ -242,6 +263,7 @@ def _datasource(node):
     graph = node.find("object-graph")
     if graph is not None:
         ds.table_count = max(1, len(graph.findall("./objects/object")))
+    ds.filters = [f for f in map(_filter, node.findall("filter")) if f]
     return ds
 
 
@@ -268,9 +290,9 @@ def instance(ws, ref):
 
 def _filter(node):
     found = refs(node.get("column"))
-    if not found:
+    if not found and not node.get("column"):
         return None
-    ds, inst = found[0]
+    ds, inst = found[0] if found else (None, node.get("column"))    # data source filters
     groups = list(node.iter("groupfilter"))
     exclude = any(g.get("function") == "except" for g in groups)
     members = [unquote(g.get("member")) for g in groups if g.get("function") == "member"]
@@ -278,9 +300,18 @@ def _filter(node):
     low, high = node.findtext("min"), node.findtext("max")
     if span is not None:
         low, high = unquote(span.get("from")), unquote(span.get("to"))
-    return Filter(ds, inst, node.get("class"), members, exclude, low, high,
-                  node.get("kind") == "hide", node.get("context") == "true",
-                  node.get("class") == "quantitative" and low is None and high is None)
+    out = Filter(ds, inst, node.get("class"), members, exclude, low, high,
+                 node.get("kind") == "hide", node.get("context") == "true",
+                 node.get("class") == "quantitative" and low is None and high is None)
+    by = {g.get("function"): g for g in groups}
+    if "filter" in by:
+        out.condition = by["filter"].get("expression") or ""
+    if "end" in by:
+        order = by.get("order")
+        out.top = (by["end"].get("count"), by["end"].get("end"),
+                   order.get("expression") if order is not None else None,
+                   order.get("direction") if order is not None else None)
+    return out
 
 
 def _table_calc(node):
@@ -320,13 +351,21 @@ def _worksheet(node, datasources):
                                             ("trend line", "trend"), ("forecast", "forecast"),
                                             ("cluster", "cluster"))
                  if any(t.startswith(match) for t in tags)]
-    for s in table.findall("view/manual-sort"):
+    older = table.findall("view/sort")      # one element for both kinds in older files
+    for s in [*table.findall("view/manual-sort"), *(s for s in older if s.get("class") == "manual")]:
         for ref in refs(s.get("column")):
             ws.sorts[ref] = _sort_members(s)
-    for s in [*table.findall("view/computed-sort"), *table.findall("view/sort")]:
+    for s in [*table.findall("view/computed-sort"), *(s for s in older if s.get("class") != "manual"),
+              *table.findall("view/alphabetic-sort"), *table.findall("view/natural-sort")]:
         by = refs(s.get("using"))
         for ref in refs(s.get("column")):
             ws.computed_sorts.append((ref, s.get("direction") or "ASC", by[0] if by else None))
+    if table.find("subtotals") is not None:
+        ws.extras.append("set of subtotals")
+    share = table.find("percentages")
+    if share is not None and share.get("enabled") == "true":
+        ws.extras.append(f"\"percentage of {share.get('mode')}\" display, so plain values show here,")
+    ws.styling = _styling(table)
     style = table.find("style")
     if style is not None:
         for key, members in _colors(style).items():
@@ -344,23 +383,57 @@ def _worksheet(node, datasources):
             ws.measure_values = [r for m in parsed.members for r in refs(m)]
         else:
             ws.filters.append(parsed)
+    order = next((m for (_, name), m in ws.sorts.items() if name == "[:Measure Names]"), [])
+    order = [r for m in order for r in refs(m)]
+    ws.measure_values.sort(key=lambda r: order.index(r) if r in order else len(order))
     return ws
+
+
+def _styling(table):
+    """Looks set by hand on a worksheet that Power BI will draw its own way."""
+    out = [label for label, path in (("tooltip wording", "panes/pane/customized-tooltip"),
+                                     ("label wording", "panes/pane/customized-label"),
+                                     ("labels switched on or off for single marks", "mark-labels"))
+           if table.find(path) is not None]
+    attrs = {f.get("attr") or "" for f in table.iterfind("style/style-rule/format")}
+    for label, starts in (("font size or weight", ("font-",)),
+                          ("borders and lines", ("border-", "line-", "stroke-", "tick-", "div-")),
+                          ("shading", ("background-", "band-", "fill-")),
+                          ("text alignment", ("text-align", "text-orientation", "vertical-align")),
+                          ("row and column sizes", ("width", "height", "col-width", "cell"))):
+        if any(a.startswith(starts) for a in attrs):
+            out.append(label)
+    return out
 
 
 def _dashboard(node):
     size = node.find("size")
     get = (lambda k, d: int(size.get(k) or d)) if size is not None else (lambda k, d: d)
-    zones, seen = [], set()
+    zones, seen, containers = [], set(), 0
     for z in node.iterfind("./zones//zone"):
         kind = z.get("type-v2") or z.get("type") or "sheet"
-        if kind in ("layout-basic", "layout-flow", "empty") or z.get("id") in seen:
+        if z.get("id") in seen:
             continue
         seen.add(z.get("id"))
+        if kind in ("layout-basic", "layout-flow", "empty"):
+            containers += 1
+            continue
         x, y, w, h = (int(z.get(k) or 0) / 100000 for k in "xywh")
         ref = z.get("name") if kind == "sheet" else z.get("param")
-        zones.append(Zone(kind, x, y, w, h, ref, _runs(z, ".//run") if kind == "text" else ""))
-    return Dashboard(node.get("name"), get("maxwidth", 1280), get("maxheight", 720), zones,
-                     node.find("devicelayouts/devicelayout") is not None)
+        attrs = {f.get("attr") for f in z.findall("zone-style/format")
+                 if f.get("value") not in ("none", "0", None)}
+        styled = [label for label, found in (
+            ("border", "border-style" in attrs), ("background color", "background-color" in attrs),
+            ("text formatting", any(set(r.attrib) for r in z.iter("run")))) if found]
+        zones.append(Zone(kind, x, y, w, h, ref, _runs(z, ".//run") if kind == "text" else "",
+                          z.get("mode"), z.get("show-title") != "false", styled))
+    phones = node.findall("devicelayouts/devicelayout")
+    phone = None if not phones else \
+        "generated" if all(p.get("auto-generated") == "true" for p in phones) else "designed"
+    return Dashboard(node.get("name"), get("maxwidth", 1280), get("maxheight", 720), zones, phone,
+                     size is None or size.get("sizing-mode") == "automatic", containers,
+                     any(f.get("attr") == "background-color"
+                         for f in node.iterfind("style/style-rule/format")))
 
 
 def read(path):
@@ -377,5 +450,11 @@ def read(path):
     for a in root.findall("actions/*"):
         command, source = a.find("command"), a.find("source")
         kind = command.get("command").split(":")[-1] if command is not None else a.tag
-        actions.append((kind, source.get("dashboard") if source is not None else None))
+        source = source.attrib if source is not None else {}
+        actions.append(Action(kind, a.get("caption") or a.get("name") or kind,
+                              source.get("dashboard"), source.get("worksheet")))
+    for view in root.findall("shared-views/shared-view"):
+        if view.get("name") in datasources:
+            datasources[view.get("name")].shared = [f for f in map(_filter, view.findall("filter"))
+                                                    if f]
     return Workbook(re.sub(r"^[0-9a-f]{8}-", "", Path(path).stem), datasources, parameters, sheets, boards, actions)

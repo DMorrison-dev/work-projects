@@ -53,8 +53,8 @@ def _convert(args):
             print(f"{Path(source).name}: {e}", file=sys.stderr)
             failed += 1
             continue
-        s = report.summary(plan)["sheets"]
-        print(f"{target}: {s['converted']} sheets converted, {s['review']} need review, "
+        s = report.summary(plan)["Worksheets"]
+        print(f"{target}: {s['converted']} sheets converted, {s['approximated']} approximated, "
               f"{s['not converted']} not converted")
     return 1 if failed else 0
 

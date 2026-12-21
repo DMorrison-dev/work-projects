@@ -8,6 +8,7 @@ anything is written.
 import re
 
 from . import formula as F
+from . import reader
 
 PEOPLE = r"(student|stu|pupil|teacher|staff|employee|emp|offender|victim|guardian|parent|mother|" \
          r"father|counselor|principal|administrator|homeroom|author|written|entered|referred|" \
@@ -103,6 +104,9 @@ class Scrubber:
         self._parameters()
         for ws in self.wb.worksheets:
             self._worksheet(ws)
+        for ds in self.wb.datasources.values():
+            for f in ds.filters + ds.shared:
+                self._filter(ds.name, f)
         return self
 
     def _parse(self):
@@ -113,6 +117,22 @@ class Scrubber:
                         self.trees[(ds.name, f.name)] = F.parse(f.formula)
                     except F.FormulaError:
                         pass
+        for dsn, f in self._filters():
+            for text in (f.condition, f.top and f.top[2]):
+                try:
+                    if text:
+                        self.trees[(dsn, id(f))] = F.parse(text)
+                except F.FormulaError:
+                    pass
+
+    def _filters(self):
+        """(data source, filter) for every filter, whatever level it sits at."""
+        for ds in self.wb.datasources.values():
+            for f in ds.filters + ds.shared:
+                yield ds.name, f
+        for ws in self.wb.worksheets:
+            for f in ws.filters:
+                yield f.ds, f
 
     def _classify(self):
         for ds in self.wb.datasources.values():
@@ -265,13 +285,18 @@ class Scrubber:
             if kind:
                 colors[key] = {self.swap(kind, m): c for m, c in colors[key].items()}
 
+    def _filter(self, dsn, f, ws=None):
+        kind = self._instance_kind(dsn, f.instance, ws)
+        if kind:
+            f.members = [self.swap(kind, m) for m in f.members]
+            f.low, f.high = self.swap(kind, f.low), self.swap(kind, f.high)
+        tree = self.trees.get((dsn, id(f)))
+        if tree is not None:
+            f.tree = self._tree(dsn, reader.Field("", f"filter on {f.instance}"), tree)
+
     def _worksheet(self, ws):
         for f in ws.filters:
-            kind = self._instance_kind(f.ds, f.instance, ws)
-            if kind:
-                f.members = [self.swap(kind, m) for m in f.members]
-                f.low = self.swap(kind, f.low)
-                f.high = self.swap(kind, f.high)
+            self._filter(f.ds, f, ws)
         for table in (ws.sorts, ws.colors):
             for ref in list(table):
                 kind = self._instance_kind(*ref, ws)

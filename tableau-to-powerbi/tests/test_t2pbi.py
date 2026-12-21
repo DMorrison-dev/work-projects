@@ -7,7 +7,7 @@ import pytest
 
 sys.path[:0] = [str(Path(__file__).parents[1]), str(Path(__file__).parent)]
 from sample import WORKBOOK  # noqa: E402
-from t2pbi import compare, dax, formula, privacy, reader  # noqa: E402
+from t2pbi import compare, dax, formula, privacy, reader, report  # noqa: E402
 from t2pbi.__main__ import convert, main  # noqa: E402
 
 
@@ -225,19 +225,130 @@ def test_drawn_analytics_are_reported(tmp_path):
     source.write_text(WORKBOOK.replace("<mark class='Bar'/>",
                                        "<mark class='Bar'/><reference-line id='r1'/>"), "utf-8")
     _, plan = convert(source, tmp_path / "out")
-    assert plan.sheets["Levels"]["status"] == "review"
+    assert plan.sheets["Levels"]["status"] == "approximated"
 
 
 def test_unconverted_sheet_is_named_on_the_page_and_in_the_report(converted):
     target, _ = converted
     boxes = [v for v in visuals(target) if v["visual"]["visualType"] == "textbox"]
     assert any("not converted" in json.dumps(v) for v in boxes)
-    assert 'Worksheet "Shape Map"' in (target / "conversion-report.md").read_text("utf-8")
+    text = (target / "conversion-report.md").read_text("utf-8")
+    assert "| Shape Map |  | Not converted | filled map or custom polygon |" in text
 
 
 def test_existing_output_is_not_overwritten(converted, tmp_path):
     with pytest.raises(FileExistsError):
         convert(tmp_path / "Sample.twb", tmp_path / "out")
+
+
+# -- nothing left out without a word
+
+
+def variant(tmp_path, *changes):
+    """Convert the sample after replacing text in it."""
+    text = WORKBOOK
+    for old, new in changes:
+        assert old in text
+        text = text.replace(old, new, 1)
+    source = tmp_path / "Variant.twb"
+    source.write_text(text, encoding="utf-8")
+    return convert(source, tmp_path / "variant")
+
+
+SCHOOL_FILTER = WORKBOOK[WORKBOOK.index("<filter class='categorical' column='[ds1].[none:school:nk]'>"):
+                         WORKBOOK.index("</view>")].strip()
+CONDITION = "<filter class='categorical' column='[ds1].[none:school:nk]'><groupfilter " \
+            "function='filter' expression='{}'><groupfilter function='level-members' " \
+            "level='[none:school:nk]'/></groupfilter></filter>"
+TOP = "<filter class='categorical' column='[ds1].[none:school:nk]'><groupfilter count='3' end='{}' " \
+      "function='end'><groupfilter direction='DESC' expression='SUM([absent])' function='order'>" \
+      "<groupfilter function='level-members' level='[none:school:nk]'/></groupfilter>" \
+      "</groupfilter></filter>"
+
+
+def rows_of(plan, kind):
+    return {name: (status, why) for name, _, status, why in report.items(plan)[kind]}
+
+
+def test_every_item_gets_a_result(converted):
+    _, plan = converted
+    found = report.items(plan)
+    assert len(found["Filters"]) == sum(len(w.filters) for w in plan.wb.worksheets)
+    assert len(found["Dashboard objects"]) == sum(len(b.zones) for b in plan.wb.dashboards)
+    assert [r[0] for r in found["Table calculations"]] == ["student_id (PctTotal)"]
+    for rows in found.values():
+        for _, _, status, why in rows:
+            assert status in report.STATUS and why != report.FORGOTTEN[1]
+            assert why or status in ("converted", "not used")
+
+
+def test_data_source_filter_reaches_every_visual_and_fixed_formula(tmp_path):
+    level = "<filter class='categorical' column='[level]'><groupfilter function='member' " \
+            "level='[level]' member='&quot;Level 3&quot;'/></filter>"
+    target, plan = variant(tmp_path, ("  </datasource>\n </datasources>",
+                                      f"{level}</datasource>\n </datasources>"))
+    table = plan.tables["ds1"]
+    kept = table.columns["Kept by data source filters"]["expression"]
+    assert kept == "(('Attendance'[level] == \"Level 3\"))"
+    assert "[Kept by data source filters] = TRUE()" in table.columns["Days Absent"]["expression"]
+    body = json.loads(next(target.rglob("report.json")).read_text("utf-8"))
+    assert "Kept by data source filters" in json.dumps(body["filterConfig"])
+    assert rows_of(plan, "Filters")["level"] == ("converted", "")
+
+
+def test_sheets_are_not_shown_when_a_data_source_filter_is_lost(tmp_path):
+    lost = "<filter class='categorical' column='[c_lod]'><groupfilter function='member' " \
+           "level='[c_lod]' member='3'/></filter>"
+    _, plan = variant(tmp_path, ("  </datasource>\n </datasources>",
+                                 f"{lost}</datasource>\n </datasources>"))
+    assert {s["status"] for s in plan.sheets.values()} == {"not converted"}
+
+
+def test_filter_by_formula_is_applied(tmp_path):
+    formula = CONDITION.format("[school] = &quot;Oak School&quot;")
+    name_filter = WORKBOOK[WORKBOOK.index("<filter class='categorical' column='[ds1].[none:c_cut"):]
+    name_filter = name_filter[:name_filter.index("</filter>") + 9]
+    _, plan = variant(tmp_path, (name_filter, formula))
+    total = next(m for m in plan.tables["ds1"].measures.values() if "Days Absent" in m["name"])
+    assert "[school] == \"Oak School\"" in total["expression"]
+
+
+def test_filter_by_aggregate_formula_stops_the_sheet(tmp_path):
+    _, plan = variant(tmp_path, (SCHOOL_FILTER, CONDITION.format("SUM([absent]) &gt; 3")))
+    assert plan.sheets["Levels"]["status"] == "not converted"
+
+
+@pytest.mark.parametrize("end,direction", [("top", 2), ("bottom", 1)])
+def test_top_filter(tmp_path, end, direction):
+    target, plan = variant(tmp_path, (SCHOOL_FILTER, TOP.format(end)))
+    found = [f for v in visuals(target) for f in v.get("filterConfig", {}).get("filters", [])
+             if f["type"] == "TopN"]
+    query = found[0]["filter"]["From"][0]["Expression"]["Subquery"]["Query"]
+    assert query["Top"] == 3 and query["OrderBy"][0]["Direction"] == direction
+    assert plan.sheets["Levels"]["status"] == "approximated"
+
+
+def test_field_left_off_the_visual_is_named(tmp_path):
+    _, plan = variant(tmp_path, ("<encodings><color column='[ds1].[none:level:nk]'/>",
+                                 "<encodings><color column='[ds1].[none:level:nk]'/>"
+                                 "<tooltip column='[ds1].[day]'/>"))
+    texts = [i.text for i in plan.sheets["Levels"]["issues"]]
+    assert '"day" on Tooltip was not converted.' in texts
+
+
+def test_layout_differences_are_named_per_dashboard(tmp_path):
+    image = "<zone h='5000' id='9' param='C:/Users/someone/logo.png' type-v2='bitmap' w='5000' " \
+            "x='90000' y='0'/>"
+    phone = "<devicelayouts><devicelayout name='Phone'/></devicelayouts></dashboard>"
+    target, plan = variant(tmp_path, ("   </zone></zones>", f"{image}</zone></zones>"),
+                           ("</dashboard>", phone),
+                           ("name='Levels' w='60000'", "name='Levels' show-title='false' w='60000'"))
+    notes = " ".join(plan.layout["Overview"])
+    assert 'Image "logo.png": missing' in notes and "phone layout designed" in notes
+    assert "someone" not in everything(target)
+    chart = next(v for v in visuals(target) if v["visual"]["visualType"] == "barChart")
+    title = chart["visual"]["visualContainerObjects"]["title"][0]["properties"]["show"]
+    assert title == {"expr": {"Literal": {"Value": "false"}}}
 
 
 # -- comparison
