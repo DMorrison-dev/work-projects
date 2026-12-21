@@ -17,3 +17,7 @@ __pycache__/
 *.xlsx
 *.csv
 data/raw/
+# Tableau workbooks and converted output can hold real records
+*.twb
+*.twbx
+tableau-to-powerbi/converted/
